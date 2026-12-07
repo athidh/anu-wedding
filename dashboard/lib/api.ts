@@ -8,6 +8,9 @@ export type Rsvp = {
   message?: string;
   createdAt: string;
   isDuplicate?: boolean;
+  /** Haldi & Sangeeth replies only: which celebrations the guest is coming to. */
+  haldi?: boolean;
+  sangeeth?: boolean;
 };
 
 export type DashboardStats = {
@@ -230,6 +233,77 @@ export async function exportCsv(): Promise<void> {
   const a = document.createElement('a');
   a.href = url;
   a.download = `wedding-rsvp-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Haldi & Sangeeth (pre-wedding celebrations) attendance              */
+/*  Backend: /api/admin/celebrations/* (separate from wedding RSVPs)    */
+/* ------------------------------------------------------------------ */
+
+export type CelebrationEvent = 'haldi' | 'sangeeth' | 'all';
+
+async function adminFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = getAuthToken() || (!REQUIRE_PASSWORD ? 'public-access' : null);
+  if (!token && REQUIRE_PASSWORD) {
+    throw new AuthError('Please log in.');
+  }
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token || 'public-access'}`,
+      'Content-Type': 'application/json',
+      ...(init.headers || {}),
+    },
+  });
+  if ((res.status === 401 || res.status === 403) && REQUIRE_PASSWORD) {
+    clearAuthToken();
+    throw new AuthError('Session expired. Please log in again.');
+  }
+  return res;
+}
+
+export async function getCelebrationRsvps(): Promise<Rsvp[]> {
+  const res = await adminFetch('/api/admin/celebrations/rsvps');
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || 'Failed to fetch Haldi & Sangeeth replies.');
+  }
+  const list: any[] = data.data || [];
+  return list.map((item) => ({
+    id: item._id || item.id,
+    name: item.name || '',
+    attending: Boolean(item.attending),
+    guests: typeof item.guests === 'number' ? item.guests : 0,
+    message: item.message || '',
+    createdAt: item.createdAt || new Date().toISOString(),
+    isDuplicate: Boolean(item.isDuplicate),
+    haldi: Boolean(item.attending && item.haldi),
+    sangeeth: Boolean(item.attending && item.sangeeth),
+  }));
+}
+
+export async function deleteCelebrationRsvp(id: string): Promise<void> {
+  const res = await adminFetch(`/api/admin/celebrations/rsvps/${id}`, { method: 'DELETE' });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || 'Failed to delete reply.');
+  }
+}
+
+export async function exportCelebrationCsv(event: CelebrationEvent): Promise<void> {
+  const res = await adminFetch(`/api/admin/celebrations/export.csv?event=${event}`);
+  if (!res.ok) {
+    throw new Error('Failed to export CSV.');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${event === 'all' ? 'haldi-sangeeth' : event}-attendance-${new Date().toISOString().slice(0, 10)}.csv`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

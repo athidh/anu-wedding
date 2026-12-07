@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
   CalendarDays,
@@ -12,9 +12,11 @@ import {
   Heart,
   KeyRound,
   Lock,
+  Music,
   LogOut,
   RefreshCw,
   Search,
+  Sun,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -22,13 +24,16 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { event } from '@/config/event';
+import { celebrations, event } from '@/config/event';
 import { REQUIRE_PASSWORD } from '@/config/auth';
 import {
   AuthError,
   clearAuthToken,
+  deleteCelebrationRsvp,
   deleteRsvp,
+  exportCelebrationCsv,
   exportCsv,
+  getCelebrationRsvps,
   getRsvps,
   getStats,
   isAuthenticated,
@@ -73,6 +78,74 @@ const initials = (name: string): string =>
 
 const normalizedName = (name: string): string => name.trim().replace(/\s+/g, ' ').toLowerCase();
 
+type Mode = 'wedding' | 'celebrations';
+type CelebrationView = 'combined' | 'haldi' | 'sangeeth';
+
+/** Stats computed in the browser for the Haldi & Sangeeth views. */
+const buildStats = (rows: Rsvp[]): DashboardStats => {
+  const attendingRows = rows.filter((r) => r.attending);
+  const people = attendingRows.reduce((sum, r) => sum + (r.guests || 0), 0);
+  const byDay = new Map<string, number>();
+  [...rows]
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    .forEach((r) => {
+      const day = new Date(r.createdAt).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+      byDay.set(day, (byDay.get(day) ?? 0) + 1);
+    });
+  return {
+    peopleAttending: people,
+    replies: rows.length,
+    declined: rows.length - attendingRows.length,
+    averagePartySize: attendingRows.length ? people / attendingRows.length : 0,
+    repliesByDay: Array.from(byDay, ([day, replies]) => ({ day, replies })),
+  };
+};
+
+/** Haldi / Sangeeth chips for a celebration reply. */
+function EventBadges({ rsvp }: { rsvp: Rsvp }) {
+  if (!rsvp.haldi && !rsvp.sangeeth) return null;
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      {rsvp.haldi && (
+        <span className="rounded-full bg-[#f6e7b0] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[.08em] text-[#7a5b12]">Haldi</span>
+      )}
+      {rsvp.sangeeth && (
+        <span className="rounded-full bg-[#e6dcf2] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[.08em] text-[#4f3a75]">Sangeeth</span>
+      )}
+    </span>
+  );
+}
+
+/** Pill switch used for Wedding / Haldi & Sangeeth and Combined / Haldi / Sangeeth. */
+function Segmented<T extends string>({
+  value,
+  onChange,
+  options,
+  size = 'md',
+}: {
+  value: T;
+  onChange: (value: T) => void;
+  options: { key: T; label: string; count?: number }[];
+  size?: 'md' | 'sm';
+}) {
+  return (
+    <div className="inline-flex max-w-full flex-wrap gap-1 rounded-full border border-gold/35 bg-[#fbf7ec] p-1">
+      {options.map((o) => (
+        <button
+          key={o.key}
+          onClick={() => onChange(o.key)}
+          className={`rounded-full font-semibold transition-all active:scale-95 ${
+            size === 'md' ? 'px-4 py-2 text-[11px] sm:px-5' : 'px-3.5 py-1.5 text-[10px]'
+          } ${value === o.key ? 'bg-green text-cream shadow-sm' : 'text-ink/65 hover:text-green'}`}
+        >
+          {o.label}
+          {o.count !== undefined && <span className="ml-1.5 opacity-65">{o.count}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function StatusPill({ attending }: { attending: boolean }) {
   return (
     <span
@@ -90,10 +163,12 @@ export function DashboardHeader({
   onRefresh,
   refreshing,
   onLogout,
+  mode = 'wedding',
 }: {
   onRefresh: () => void;
   refreshing: boolean;
   onLogout: () => void;
+  mode?: Mode;
 }) {
   return (
     <header className="relative overflow-hidden bg-green text-cream shadow-float">
@@ -115,7 +190,11 @@ export function DashboardHeader({
           </div>
           <p className="mt-1 flex items-center gap-1.5 text-[10px] uppercase tracking-[.18em] text-cream/70 sm:mt-2 sm:gap-2">
             <CalendarDays className="h-3 w-3 shrink-0 text-gold" />
-            <span className="truncate">{event.shortDate} · {event.place}</span>
+            <span className="truncate">
+              {mode === 'celebrations'
+                ? `Haldi & Sangeeth · ${celebrations.shortDate} · ${celebrations.place}`
+                : `${event.shortDate} · ${event.place}`}
+            </span>
           </p>
         </div>
 
@@ -235,21 +314,27 @@ export function AttendanceDonut({
   attending,
   declined,
   people,
+  title = 'Attending vs declined',
+  firstLabel = 'attending',
+  secondLabel = 'declined',
 }: {
   attending: number;
   declined: number;
   people: number;
+  title?: string;
+  firstLabel?: string;
+  secondLabel?: string;
 }) {
   const data = [
-    { name: 'Attending', value: attending || (declined === 0 ? 1 : 0), color: '#2e4a3b' },
-    { name: "Can't make it", value: declined, color: '#b4584e' },
+    { name: firstLabel, value: attending || (declined === 0 ? 1 : 0), color: '#2e4a3b' },
+    { name: secondLabel, value: declined, color: '#b4584e' },
   ];
 
   return (
     <article className="rounded-[18px] border border-gold/40 bg-cream p-4 shadow-card sm:rounded-[20px] sm:p-6">
       <div className="mb-2">
         <p className="text-[10px] font-semibold uppercase tracking-[.19em] text-gold">Response mix</p>
-        <h2 className="mt-1 font-serif text-[22px] text-green sm:text-[27px]">Attending vs declined</h2>
+        <h2 className="mt-1 font-serif text-[22px] text-green sm:text-[27px]">{title}</h2>
       </div>
       <div className="relative mx-auto h-[180px] max-w-[260px] sm:h-[210px] sm:max-w-[280px]">
         <ResponsiveContainer width="100%" height="100%">
@@ -277,11 +362,11 @@ export function AttendanceDonut({
       <div className="mx-auto flex max-w-[280px] justify-center gap-5 text-[11px] text-ink/70">
         <span className="flex items-center gap-1.5">
           <i className="h-2 w-2 rounded-full bg-green" />
-          {attending} attending
+          {attending} {firstLabel}
         </span>
         <span className="flex items-center gap-1.5">
           <i className="h-2 w-2 rounded-full bg-rose" />
-          {declined} declined
+          {declined} {secondLabel}
         </span>
       </div>
     </article>
@@ -298,6 +383,7 @@ export function GuestToolbar({
   counts,
   onExport,
   isExporting,
+  showStatusFilter = true,
 }: {
   search: string;
   setSearch: (value: string) => void;
@@ -308,6 +394,7 @@ export function GuestToolbar({
   counts: { all: number; attending: number; declined: number };
   onExport: () => void;
   isExporting: boolean;
+  showStatusFilter?: boolean;
 }) {
   return (
     <div className="space-y-4 border-b border-gold/20 pb-5">
@@ -345,7 +432,7 @@ export function GuestToolbar({
           </Button>
         </div>
       </div>
-      <div className="flex flex-wrap gap-2">
+      {showStatusFilter && <div className="flex flex-wrap gap-2">
         {[
           ['all', 'All', counts.all],
           ['attending', 'Attending', counts.attending],
@@ -363,7 +450,7 @@ export function GuestToolbar({
             {label} <span className="ml-1 opacity-65">{count}</span>
           </button>
         ))}
-      </div>
+      </div>}
     </div>
   );
 }
@@ -382,12 +469,14 @@ export function GuestTable({
   newIds,
   onSelect,
   onDelete,
+  showEvents = false,
 }: {
   rows: Rsvp[];
   duplicateIds: Set<string>;
   newIds: Set<string>;
   onSelect: (rsvp: Rsvp) => void;
   onDelete: (rsvp: Rsvp) => void;
+  showEvents?: boolean;
 }) {
   return (
     <div className="hidden overflow-x-auto md:block">
@@ -396,6 +485,7 @@ export function GuestTable({
           <tr className="border-b border-gold/20 text-[10px] uppercase tracking-[.13em] text-ink/45">
             <th className="pb-3 pl-2 font-semibold">Guest</th>
             <th className="pb-3 font-semibold">Status</th>
+            {showEvents && <th className="pb-3 font-semibold">Celebrations</th>}
             <th className="pb-3 font-semibold">Guests</th>
             <th className="pb-3 font-semibold">Message</th>
             <th className="pb-3 font-semibold">Received</th>
@@ -425,6 +515,11 @@ export function GuestTable({
               <td>
                 <StatusPill attending={rsvp.attending} />
               </td>
+              {showEvents && (
+                <td>
+                  <EventBadges rsvp={rsvp} />
+                </td>
+              )}
               <td className="font-semibold text-green">{rsvp.guests || '—'}</td>
               <td className="max-w-[240px] truncate text-xs text-ink/65">
                 {rsvp.message || 'No message'}
@@ -491,6 +586,7 @@ export function GuestCard({
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <StatusPill attending={rsvp.attending} />
+        <EventBadges rsvp={rsvp} />
         <span className="text-xs font-medium text-ink/65">
           {rsvp.guests ? `${rsvp.guests} ${rsvp.guests === 1 ? 'guest' : 'guests'}` : 'No guests'}
         </span>
@@ -535,7 +631,10 @@ export function GuestDrawer({
                 {initials(rsvp.name)}
               </div>
               <div>
-                <StatusPill attending={rsvp.attending} />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StatusPill attending={rsvp.attending} />
+                  <EventBadges rsvp={rsvp} />
+                </div>
                 <p className="mt-1.5 text-xs text-ink/55">Received {formatRelative(rsvp.createdAt)}</p>
               </div>
             </div>
@@ -757,6 +856,31 @@ export default function Dashboard() {
   const [selected, setSelected] = useState<Rsvp | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Rsvp | null>(null);
   const [newIds, setNewIds] = useState<Set<string>>(new Set());
+  const [mode, setMode] = useState<Mode>('wedding');
+  const [view, setView] = useState<CelebrationView>('combined');
+  const modeRef = useRef<Mode>('wedding');
+  modeRef.current = mode;
+
+  // Open the tab from the link (?tab=celebrations&view=haldi), else the tab used last time
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get('tab');
+    const wanted = tab === 'celebrations' || tab === 'wedding' ? tab : localStorage.getItem('dashboard_mode');
+    if (wanted === 'celebrations') setMode('celebrations');
+    const v = params.get('view');
+    if (v === 'combined' || v === 'haldi' || v === 'sangeeth') setView(v);
+  }, []);
+
+  const switchMode = (next: Mode) => {
+    if (next === mode) return;
+    localStorage.setItem('dashboard_mode', next);
+    setRsvps([]);
+    setNewIds(new Set());
+    setLoading(true);
+    setSearch('');
+    setFilter('all');
+    setMode(next);
+  };
 
   // Check initial login state
   useEffect(() => {
@@ -768,16 +892,19 @@ export default function Dashboard() {
     else setRefreshing(true);
     setError(false);
 
+    const requested = modeRef.current;
     try {
-      const nextRsvps = await getRsvps();
-      const nextStats = await getStats(nextRsvps);
+      const nextRsvps = requested === 'wedding' ? await getRsvps() : await getCelebrationRsvps();
+      const nextStats = requested === 'wedding' ? await getStats(nextRsvps) : null;
+      // Ignore a response that arrives after the user switched tabs
+      if (modeRef.current !== requested) return;
 
       setRsvps((previous) => {
         const previousIds = new Set(previous.map((r) => r.id));
         setNewIds(new Set(nextRsvps.filter((r) => !previousIds.has(r.id)).map((r) => r.id)));
         return nextRsvps;
       });
-      setStats(nextStats);
+      if (nextStats) setStats(nextStats);
     } catch (err: unknown) {
       if (err instanceof AuthError) {
         setAuthed(false);
@@ -798,23 +925,52 @@ export default function Dashboard() {
       }, 12000);
       return () => window.clearInterval(interval);
     }
-  }, [authed, deleteTarget]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed, deleteTarget, mode]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, filter, sort]);
+  }, [search, filter, sort, mode, view]);
+
+  // The Haldi or Sangeeth view lists only the guests coming to that celebration.
+  const eventView = mode === 'celebrations' && view !== 'combined' ? view : null;
+  const otherEvent = eventView === 'haldi' ? 'sangeeth' : 'haldi';
+  const viewRows = useMemo<Rsvp[]>(() => {
+    if (!eventView) return rsvps;
+    return rsvps.filter((r) => r.attending && Boolean(r[eventView]));
+  }, [rsvps, eventView]);
+  const alsoOther = useMemo(
+    () => (eventView ? viewRows.filter((r) => Boolean(r[otherEvent])) : []),
+    [viewRows, eventView, otherEvent]
+  );
+  useEffect(() => {
+    if (eventView) setFilter('all');
+  }, [eventView]);
+
+  const celebrationTotals = useMemo(() => {
+    const going = (key: 'haldi' | 'sangeeth') => rsvps.filter((r) => r.attending && r[key]);
+    const sum = (rows: Rsvp[]) => rows.reduce((total, r) => total + (r.guests || 0), 0);
+    const haldi = going('haldi');
+    const sangeeth = going('sangeeth');
+    return {
+      haldi: { replies: haldi.length, people: sum(haldi) },
+      sangeeth: { replies: sangeeth.length, people: sum(sangeeth) },
+    };
+  }, [rsvps]);
+
+  const shownStats = useMemo(() => (mode === 'wedding' ? stats : buildStats(viewRows)), [mode, stats, viewRows]);
 
   const duplicateIds = useMemo(() => {
     const grouped = new Map<string, string[]>();
-    rsvps.forEach((r) =>
+    viewRows.forEach((r) =>
       grouped.set(normalizedName(r.name), [...(grouped.get(normalizedName(r.name)) ?? []), r.id])
     );
     return new Set(Array.from(grouped.values()).filter((ids) => ids.length > 1).flat());
-  }, [rsvps]);
+  }, [viewRows]);
 
   const filteredRows = useMemo(() => {
     const value = search.trim().toLowerCase();
-    const filtered = rsvps.filter(
+    const filtered = viewRows.filter(
       (r) =>
         (!value || r.name.toLowerCase().includes(value) || r.message?.toLowerCase().includes(value)) &&
         (filter === 'all' || (filter === 'attending' ? r.attending : !r.attending))
@@ -828,14 +984,14 @@ export default function Dashboard() {
         ? b.guests - a.guests
         : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  }, [rsvps, search, filter, sort]);
+  }, [viewRows, search, filter, sort]);
 
   const pageCount = Math.max(1, Math.ceil(filteredRows.length / 10));
   const pageRows = filteredRows.slice((page - 1) * 10, page * 10);
   const counts = {
-    all: rsvps.length,
-    attending: rsvps.filter((r) => r.attending).length,
-    declined: rsvps.filter((r) => !r.attending).length,
+    all: viewRows.length,
+    attending: viewRows.filter((r) => r.attending).length,
+    declined: viewRows.filter((r) => !r.attending).length,
   };
 
   const handleManualRefresh = async () => {
@@ -856,8 +1012,18 @@ export default function Dashboard() {
   const handleExportCsv = async () => {
     setIsExporting(true);
     try {
-      await exportCsv();
-      toast.success('CSV Downloaded', { description: 'Wedding RSVP list saved as spreadsheet.' });
+      if (mode === 'wedding') {
+        await exportCsv();
+        toast.success('CSV Downloaded', { description: 'Wedding RSVP list saved as spreadsheet.' });
+      } else {
+        await exportCelebrationCsv(view === 'combined' ? 'all' : view);
+        toast.success('CSV Downloaded', {
+          description:
+            view === 'combined'
+              ? 'Haldi & Sangeeth replies saved as spreadsheet.'
+              : `Guests coming to the ${view === 'haldi' ? 'Haldi' : 'Sangeeth'} saved as spreadsheet.`,
+        });
+      }
     } catch (err: unknown) {
       toast.error('Export failed', {
         description: err instanceof Error ? err.message : 'Please check your connection.',
@@ -875,13 +1041,16 @@ export default function Dashboard() {
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     try {
-      await deleteRsvp(deleteTarget.id);
+      if (mode === 'wedding') await deleteRsvp(deleteTarget.id);
+      else await deleteCelebrationRsvp(deleteTarget.id);
       setRsvps((current) => current.filter((r) => r.id !== deleteTarget.id));
       toast.success('Reply deleted', {
         description: `${deleteTarget.name.trim()} was removed from the list.`,
       });
-      const nextStats = await getStats(rsvps.filter((r) => r.id !== deleteTarget.id));
-      setStats(nextStats);
+      if (mode === 'wedding') {
+        const nextStats = await getStats(rsvps.filter((r) => r.id !== deleteTarget.id));
+        setStats(nextStats);
+      }
     } catch (err: unknown) {
       toast.error('Failed to delete', {
         description: err instanceof Error ? err.message : 'Please try again.',
@@ -905,6 +1074,7 @@ export default function Dashboard() {
         onRefresh={handleManualRefresh}
         refreshing={refreshing}
         onLogout={handleLogout}
+        mode={mode}
       />
 
       <main className="mx-auto max-w-[1280px] px-4 py-6 sm:px-8 sm:py-9 lg:px-12">
@@ -914,7 +1084,7 @@ export default function Dashboard() {
               A warm welcome awaits
             </p>
             <h1 className="font-serif text-[30px] leading-tight text-green sm:text-[42px]">
-              Guest replies
+              {mode === 'wedding' ? 'Guest replies' : 'Haldi & Sangeeth'}
             </h1>
           </div>
           <div className="hidden items-center gap-2 text-right sm:flex">
@@ -922,9 +1092,35 @@ export default function Dashboard() {
             <p className="text-[11px] leading-tight text-ink/50">
               Live RSVP snapshot
               <br />
-              Palakkad ceremony
+              {mode === 'wedding' ? 'Palakkad ceremony' : 'Friday celebrations'}
             </p>
           </div>
+        </div>
+
+        <div className="mb-6 flex flex-col gap-3 sm:mb-8 sm:flex-row sm:items-center sm:justify-between">
+          <Segmented<Mode>
+            value={mode}
+            onChange={switchMode}
+            options={[
+              { key: 'wedding', label: 'Wedding' },
+              { key: 'celebrations', label: 'Haldi & Sangeeth' },
+            ]}
+          />
+          {mode === 'celebrations' && (
+            <Segmented<CelebrationView>
+              size="sm"
+              value={view}
+              onChange={(v) => {
+                setView(v);
+                setFilter('all');
+              }}
+              options={[
+                { key: 'combined', label: 'Combined', count: rsvps.length },
+                { key: 'haldi', label: 'Haldi', count: celebrationTotals.haldi.replies },
+                { key: 'sangeeth', label: 'Sangeeth', count: celebrationTotals.sangeeth.replies },
+              ]}
+            />
+          )}
         </div>
 
         {error ? (
@@ -951,40 +1147,94 @@ export default function Dashboard() {
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <StatCard
-                  label="People attending"
-                  value={stats.peopleAttending}
-                  caption={`across ${counts.attending} attending`}
-                  icon={Users}
-                />
-                <StatCard
-                  label="Replies"
-                  value={stats.replies}
-                  caption="total responses in database"
-                  icon={Check}
-                />
-                <StatCard
-                  label="Can't make it"
-                  value={stats.declined}
-                  caption="with love from afar"
-                  icon={X}
-                />
-                <StatCard
-                  label="Average party size"
-                  value={stats.averagePartySize.toFixed(1)}
-                  caption="guests per attending response"
-                  icon={Sparkles}
-                />
+                {mode === 'wedding' || view !== 'combined' ? (
+                  <>
+                    <StatCard
+                      label={
+                        mode === 'wedding'
+                          ? 'People attending'
+                          : `Coming to ${view === 'haldi' ? 'Haldi' : 'Sangeeth'}`
+                      }
+                      value={shownStats.peopleAttending}
+                      caption={
+                        mode === 'wedding'
+                          ? `across ${counts.attending} attending`
+                          : `people · ${view === 'haldi' ? celebrations.haldiTime : celebrations.sangeethTime}`
+                      }
+                      icon={mode === 'wedding' ? Users : view === 'haldi' ? Sun : Music}
+                    />
+                    <StatCard
+                      label={mode === 'wedding' ? 'Replies' : 'Replies'}
+                      value={mode === 'wedding' ? shownStats.replies : counts.all}
+                      caption={mode === 'wedding' ? 'total responses in database' : 'families and friends coming'}
+                      icon={Check}
+                    />
+                    {mode === 'wedding' ? (
+                      <StatCard label="Can't make it" value={shownStats.declined} caption="with love from afar" icon={X} />
+                    ) : (
+                      <StatCard
+                        label={`Also at ${otherEvent === 'haldi' ? 'Haldi' : 'Sangeeth'}`}
+                        value={alsoOther.length}
+                        caption={`replies coming to both · ${alsoOther.reduce((t, r) => t + (r.guests || 0), 0)} people`}
+                        icon={otherEvent === 'haldi' ? Sun : Music}
+                      />
+                    )}
+                    <StatCard
+                      label="Average party size"
+                      value={shownStats.averagePartySize.toFixed(1)}
+                      caption="guests per attending response"
+                      icon={Sparkles}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <StatCard
+                      label="People attending"
+                      value={shownStats.peopleAttending}
+                      caption={`across ${counts.attending} attending replies`}
+                      icon={Users}
+                    />
+                    <StatCard
+                      label="Haldi"
+                      value={celebrationTotals.haldi.people}
+                      caption={`people · ${celebrationTotals.haldi.replies} replies`}
+                      icon={Sun}
+                    />
+                    <StatCard
+                      label="Sangeeth"
+                      value={celebrationTotals.sangeeth.people}
+                      caption={`people · ${celebrationTotals.sangeeth.replies} replies`}
+                      icon={Music}
+                    />
+                    <StatCard
+                      label="Can't make it"
+                      value={shownStats.declined}
+                      caption="with love from afar"
+                      icon={X}
+                    />
+                  </>
+                )}
               </div>
             )}
 
             <div className="mt-5 grid gap-4 sm:gap-5 lg:grid-cols-[1.4fr_1fr]">
-              <RepliesChart data={stats.repliesByDay} />
-              <AttendanceDonut
-                attending={counts.attending}
-                declined={counts.declined}
-                people={stats.peopleAttending}
-              />
+              <RepliesChart data={shownStats.repliesByDay} />
+              {eventView ? (
+                <AttendanceDonut
+                  attending={counts.all - alsoOther.length}
+                  declined={alsoOther.length}
+                  people={shownStats.peopleAttending}
+                  title={`Only ${eventView === 'haldi' ? 'Haldi' : 'Sangeeth'} vs both`}
+                  firstLabel={`only ${eventView === 'haldi' ? 'Haldi' : 'Sangeeth'}`}
+                  secondLabel="both"
+                />
+              ) : (
+                <AttendanceDonut
+                  attending={counts.attending}
+                  declined={counts.declined}
+                  people={shownStats.peopleAttending}
+                />
+              )}
             </div>
 
             <section className="mt-5 rounded-[18px] border border-gold/40 bg-cream p-4 shadow-card sm:rounded-[20px] sm:p-6">
@@ -994,7 +1244,9 @@ export default function Dashboard() {
                     Your people
                   </p>
                   <h2 className="mt-1 font-serif text-[24px] text-green sm:text-[27px]">
-                    All replies{' '}
+                    {mode === 'wedding' || view === 'combined'
+                      ? 'All replies'
+                      : `${view === 'haldi' ? 'Haldi' : 'Sangeeth'} guests`}{' '}
                     <span className="font-sans text-xs text-ink/45">
                       · {filteredRows.length} {filteredRows.length === 1 ? 'reply' : 'replies'}
                     </span>
@@ -1016,6 +1268,7 @@ export default function Dashboard() {
                 counts={counts}
                 onExport={handleExportCsv}
                 isExporting={isExporting}
+                showStatusFilter={!eventView}
               />
 
               {pageRows.length ? (
@@ -1039,6 +1292,7 @@ export default function Dashboard() {
                       newIds={newIds}
                       onSelect={setSelected}
                       onDelete={requestDelete}
+                      showEvents={mode === 'celebrations'}
                     />
                   </div>
 
@@ -1080,7 +1334,7 @@ export default function Dashboard() {
       </main>
 
       <footer className="pb-8 pt-3 text-center text-[10px] font-semibold uppercase tracking-[.22em] text-gold">
-        {event.shortDate} · {event.place}
+        {mode === 'wedding' ? `${event.shortDate} · ${event.place}` : `${celebrations.shortDate} · ${celebrations.place}`}
       </footer>
 
       <GuestDrawer

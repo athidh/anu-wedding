@@ -8,6 +8,8 @@ require('dotenv').config();
 const { connectDB, isConnected } = require('./config/db');
 const rsvpRoutes = require('./routes/rsvp');
 const adminRoutes = require('./routes/admin');
+const celebrationRoutes = require('./routes/celebrations');
+const celebrationAdminRoutes = require('./routes/celebrationsAdmin');
 
 // Check if .env exists
 const envPath = path.join(__dirname, '..', '.env');
@@ -75,6 +77,9 @@ app.use('/monitoring', express.static(path.join(__dirname, '..', 'monitoring')))
 // API Routes
 app.use('/api/rsvp', rsvpRoutes);
 app.use('/api/admin', adminRoutes);
+// Haldi & Sangeeth (pre-wedding celebrations) attendance, stored separately from wedding RSVPs
+app.use('/api/celebrations', celebrationRoutes);
+app.use('/api/admin/celebrations', celebrationAdminRoutes);
 
 // 404 Handler
 app.use((req, res) => {
@@ -105,6 +110,7 @@ async function startServer() {
     console.log(`- Health:     http://localhost:${PORT}/api/health`);
     console.log(`- RSVP:       POST http://localhost:${PORT}/api/rsvp`);
     console.log(`- Admin:      http://localhost:${PORT}/api/admin/*`);
+    console.log(`- Haldi/Sangeeth: POST http://localhost:${PORT}/api/celebrations/rsvp`);
     console.log(`- Dashboard:  http://localhost:3001\n`);
   });
 }
